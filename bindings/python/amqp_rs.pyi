@@ -26,6 +26,10 @@ RpcHandler = Union[
 class RequeueError(Exception): ...
 
 
+class BatchPublishError(Exception):
+    failures: Dict[int, Exception]
+
+
 def init_tokio(worker_threads: Optional[int] = None) -> None: ...
 
 
@@ -207,7 +211,7 @@ class Config:
         password: str,
         virtual_host: str,
         options: ConfigOptions,
-        tls_adaptor: Optional[TlsAdaptor]
+        tls_adaptor: Optional[TlsAdaptor] = None,
     ) -> None: ...
 
 

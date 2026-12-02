@@ -1,9 +1,32 @@
 use amqp_client_rust::errors::{AppError as RuAppError, AppErrorType, RequeueError as RuRequeueError};
 use pyo3::exceptions::PyException;
+use pyo3::types::{PyAnyMethods, PyDict};
 use pyo3::{PyErr, Python};
 use std::fmt::{self, Display};
 
 pyo3::create_exception!(amqp_rs, RequeueError, PyException);
+pyo3::create_exception!(amqp_rs, BatchPublishError, PyException);
+
+/// Creates a `BatchPublishError` with `.failures: dict[int, Exception]` mapping each
+/// failed message index to the exact exception that `publish()` would have raised.
+pub fn make_batch_publish_error(
+    py: Python<'_>,
+    total: usize,
+    failures: Vec<(usize, PyErr)>,
+) -> PyErr {
+    let summary = format!(
+        "Batch publish failed: {}/{} messages failed",
+        failures.len(),
+        total
+    );
+    let err = PyErr::new::<BatchPublishError, _>(summary);
+    let dict = PyDict::new(py);
+    for (idx, item_err) in failures {
+        let _ = dict.set_item(idx, item_err.into_value(py));
+    }
+    let _ = err.value(py).setattr("failures", dict);
+    err
+}
 
 /// Converts a Python exception raised inside a subscriber/RPC handler into a Rust
 /// boxed error, preserving `RequeueError` so `amqp-client-rust` sends `Basic.Nack(requeue=true)`.

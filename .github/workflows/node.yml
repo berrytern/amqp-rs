@@ -1,0 +1,176 @@
+name: Node CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - '[0-9]*.[0-9]*.[0-9]*'
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+  pull_request:
+    paths:
+      - 'bindings/node/**'
+      - 'core/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/node.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  MACOSX_DEPLOYMENT_TARGET: '10.15'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build - ${{ matrix.settings.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        settings:
+          - host: macos-15-intel
+            target: x86_64-apple-darwin
+            build: yarn build --target x86_64-apple-darwin
+          - host: macos-15
+            target: aarch64-apple-darwin
+            build: yarn build --target aarch64-apple-darwin
+          - host: windows-latest
+            target: x86_64-pc-windows-msvc
+            build: yarn build --target x86_64-pc-windows-msvc
+          - host: windows-latest
+            target: aarch64-pc-windows-msvc
+            build: yarn build --target aarch64-pc-windows-msvc
+          - host: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            build: yarn build --target x86_64-unknown-linux-gnu --use-napi-cross
+          - host: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            docker: node:22-bullseye
+            build: yarn build --target aarch64-unknown-linux-gnu
+          - host: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            docker: node:22-alpine
+            build: yarn build --target x86_64-unknown-linux-musl
+          - host: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            docker: node:22-alpine
+            build: yarn build --target aarch64-unknown-linux-musl
+
+    runs-on: ${{ matrix.settings.host }}
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        if: ${{ !matrix.settings.docker }}
+        with:
+          node-version: 22
+
+      - name: Enable Corepack
+        if: ${{ !matrix.settings.docker }}
+        run: corepack enable
+
+      - name: Install Rust toolchain
+        if: ${{ !matrix.settings.docker }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.settings.target }}
+
+      - name: Install dependencies (host)
+        if: ${{ !matrix.settings.docker }}
+        working-directory: bindings/node
+        run: yarn install --immutable
+
+      - name: Build native addon (host)
+        if: ${{ !matrix.settings.docker }}
+        working-directory: bindings/node
+        run: ${{ matrix.settings.build }}
+
+      - name: Build native addon (Docker)
+        if: ${{ matrix.settings.docker }}
+        uses: addnab/docker-run-action@v3
+        with:
+          image: ${{ matrix.settings.docker }}
+          options: >-
+            --user 0:0
+            -v ${{ github.workspace }}:/workspace
+            -w /workspace/bindings/node
+          run: |
+            set -e
+            if command -v apk >/dev/null 2>&1; then
+              apk add --no-cache build-base curl
+              ln -sf /usr/bin/gcc /usr/local/bin/aarch64-linux-musl-gcc
+              ln -sf /usr/bin/gcc /usr/local/bin/x86_64-linux-musl-gcc
+            else
+              apt-get update && apt-get install -y --no-install-recommends build-essential curl ca-certificates
+            fi
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+            export PATH="$HOME/.cargo/bin:$PATH"
+            corepack enable
+            yarn install --immutable
+            ${{ matrix.settings.build }}
+
+      - name: Upload native binary
+        uses: actions/upload-artifact@v6
+        with:
+          name: bindings-${{ matrix.settings.target }}
+          path: bindings/node/*.node
+          if-no-files-found: error
+
+  publish:
+    name: Publish to npm
+    runs-on: ubuntu-latest
+    if: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
+    needs: [build]
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/amqp-rs
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Update npm for OIDC Trusted Publishing
+        run: npm install -g npm@latest
+
+      - name: Enable Corepack
+        run: corepack enable
+
+      - name: Install dependencies
+        working-directory: bindings/node
+        run: yarn install --immutable
+
+      - name: Download all native binaries
+        uses: actions/download-artifact@v6
+        with:
+          pattern: bindings-*
+          path: bindings/node/artifacts
+          merge-multiple: true
+
+      - name: Prepare npm platform packages
+        working-directory: bindings/node
+        run: |
+          yarn napi create-npm-dirs
+          yarn napi artifacts --output-dir ./artifacts
+          ls -la npm
+
+      - name: Publish platform packages and root package (OIDC Trusted Publishing)
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        working-directory: bindings/node
+        run: |
+          yarn napi prepublish -t npm --skip-optional-publish
+          for dir in npm/*; do
+            echo "Publishing $dir..."
+            (cd "$dir" && npm publish --provenance --access public)
+          done
+          npm publish --provenance --access public --ignore-scripts

@@ -1,6 +1,6 @@
 # amqp-rs
 
-[![License](https://img.shields.io/badge/license-Apache%202-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache%202-blue.svg)](https://github.com/berrytern/amqp-rs/blob/master/LICENSE)
 <a href="https://pypi.org/project/amqp-rs" target="_blank">
     <img src="https://img.shields.io/pypi/v/amqp-rs?color=%2334D058&label=pypi%20package" alt="Package version">
 </a>
@@ -210,14 +210,19 @@ async def rpc_example():
 For high-throughput publishing of many small messages, use `publish_batch()` for a single FFI crossing or enable transparent micro-batching with `BatchConfig`:
 
 ```python
-from amqp_rs import BatchConfig
+from amqp_rs import BatchConfig, BatchPublishError
 
-# Explicit batch publish
-await bus.publish_batch(
-    "orders_exchange",
-    "orders.created",
-    [b'{"id": 1}', b'{"id": 2}', b'{"id": 3}'],
-)
+# Explicit batch publish (raises BatchPublishError with `err.failures: dict[int, Exception]` on failure)
+try:
+    await bus.publish_batch(
+        "orders_exchange",
+        "orders.created",
+        [b'{"id": 1}', b'{"id": 2}', b'{"id": 3}'],
+    )
+except BatchPublishError as err:
+    # Only failed indices are present in err.failures (ordered dict[int, Exception])
+    for idx, exc in err.failures.items():
+        print(f"Message {idx} failed: {exc}")
 
 # Transparent auto-batching
 batch_cfg = BatchConfig(
@@ -233,4 +238,4 @@ bus = AsyncEventbus(config, QoSConfig.default(), batch_config=batch_cfg)
 
 ## License
 
-This project is licensed under the [Apache 2.0 License](LICENSE).
+This project is licensed under the [Apache 2.0 License](https://github.com/berrytern/amqp-rs/blob/master/LICENSE).
