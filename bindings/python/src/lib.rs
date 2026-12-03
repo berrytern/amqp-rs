@@ -11,7 +11,9 @@ pub use amqp_client_rust;
 pub mod api;
 pub mod exceptions;
 pub mod utils;
-use exceptions::{AppError, RequeueError, py_err_to_handler_error};
+use exceptions::{
+    AppError, BatchPublishError, RequeueError, make_batch_publish_error, py_err_to_handler_error,
+};
 
 use crate::{
     api::connection::AsyncConnection,
@@ -358,9 +360,9 @@ impl AsyncEventbus {
         let eventbus = Arc::clone(&slf.eventbus);
         let py = slf.py();
 
-        let exchange_name: Arc<str> = Arc::from(exchange_name);
-        let routing_key: Arc<str> = Arc::from(routing_key);
-        let content_type: Arc<str> = Arc::from(content_type.unwrap_or("application/json"));
+        let exchange_name = exchange_name.to_owned();
+        let routing_key = routing_key.to_owned();
+        let content_type = content_type.unwrap_or("application/json").to_owned();
         let content_encoding = content_encoding.clone();
 
         let mut payloads = Vec::with_capacity(messages.len());
@@ -369,40 +371,79 @@ impl AsyncEventbus {
         }
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let total = payloads.len();
             let command_timeout = command_timeout.map(std::time::Duration::from_secs);
-            let mut tasks = Vec::with_capacity(payloads.len());
-            for payload in payloads {
-                let bus = Arc::clone(&eventbus);
-                let ex = Arc::clone(&exchange_name);
-                let rk = Arc::clone(&routing_key);
-                let ct = Arc::clone(&content_type);
-                let ce = content_encoding.clone();
-                let dm = delivery_mode.clone();
-                tasks.push(tokio::spawn(async move {
-                    let pub_opts = RuPublishOptions {
-                        content_type: &ct,
-                        content_encoding: ce.into(),
-                        command_timeout,
-                        delivery_mode: dm.into(),
-                        expiration: None,
-                    };
-                    bus.publish(
-                        &ex,
-                        &rk,
-                        payload,
-                        &pub_opts,
-                    )
-                    .await
-                }));
+            let failures: Vec<(usize, Result<AppError, String>)> =
+                if matches!(content_encoding, ContentEncoding::Null) {
+                    let futs = payloads.into_iter().enumerate().map(|(idx, payload)| {
+                        let bus = &eventbus;
+                        let ex = exchange_name.as_str();
+                        let rk = routing_key.as_str();
+                        let ct = content_type.as_str();
+                        let pub_opts = RuPublishOptions {
+                            content_type: ct,
+                            content_encoding: amqp_client_rust::api::utils::ContentEncoding::None,
+                            command_timeout,
+                            delivery_mode: delivery_mode.clone().into(),
+                            expiration: None,
+                        };
+                        async move { (idx, bus.publish(ex, rk, payload, &pub_opts).await) }
+                    });
+                    futures::future::join_all(futs)
+                        .await
+                        .into_iter()
+                        .filter_map(|(idx, res)| res.err().map(|e| (idx, Ok(AppError::from(e)))))
+                        .collect()
+                } else {
+                    let exchange_name: Arc<str> = Arc::from(exchange_name);
+                    let routing_key: Arc<str> = Arc::from(routing_key);
+                    let content_type: Arc<str> = Arc::from(content_type);
+                    let mut tasks = Vec::with_capacity(total);
+                    for payload in payloads {
+                        let bus = Arc::clone(&eventbus);
+                        let ex = Arc::clone(&exchange_name);
+                        let rk = Arc::clone(&routing_key);
+                        let ct = Arc::clone(&content_type);
+                        let ce = content_encoding.clone();
+                        let dm = delivery_mode.clone();
+                        tasks.push(tokio::spawn(async move {
+                            let pub_opts = RuPublishOptions {
+                                content_type: &ct,
+                                content_encoding: ce.into(),
+                                command_timeout,
+                                delivery_mode: dm.into(),
+                                expiration: None,
+                            };
+                            bus.publish(&ex, &rk, payload, &pub_opts).await
+                        }));
+                    }
+                    let mut errs = Vec::new();
+                    for (idx, task) in tasks.into_iter().enumerate() {
+                        match task.await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => errs.push((idx, Ok(AppError::from(e)))),
+                            Err(e) => errs.push((idx, Err(e.to_string()))),
+                        }
+                    }
+                    errs
+                };
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(Python::attach(|py| {
+                    let py_failures = failures
+                        .into_iter()
+                        .map(|(idx, res)| {
+                            let py_err = match res {
+                                Ok(app_err) => PyErr::from(app_err),
+                                Err(msg) => pyo3::exceptions::PyRuntimeError::new_err(msg),
+                            };
+                            (idx, py_err)
+                        })
+                        .collect();
+                    make_batch_publish_error(py, total, py_failures)
+                }))
             }
-            for task in tasks {
-                match task.await {
-                    Ok(Ok(())) => {},
-                    Ok(Err(e)) => return Err(AppError::from(e).into()),
-                    Err(e) => return Err(pyo3::exceptions::PyRuntimeError::new_err(e.to_string())),
-                }
-            }
-            Ok(())
         })
     }
 
@@ -922,5 +963,6 @@ fn amqp_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BatchConfig>()?;
     m.add_class::<DeliveryAck>()?;
     m.add("RequeueError", m.py().get_type::<RequeueError>())?;
+    m.add("BatchPublishError", m.py().get_type::<BatchPublishError>())?;
     Ok(())
 }

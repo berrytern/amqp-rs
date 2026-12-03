@@ -1,6 +1,6 @@
 # amqp-rs (Node.js)
 
-[![License](https://img.shields.io/badge/license-Apache%202-blue.svg)](../../LICENSE)
+[![License](https://img.shields.io/badge/license-Apache%202-blue.svg)](./LICENSE)
 
 **amqp-rs** is a high-performance Node.js AMQP client library written in Rust using [NAPI-RS](https://napi.rs/) and Tokio. It provides native asynchronous primitives for RabbitMQ with resilient connection actors, fail-fast topology declaration, and full TypeScript definitions.
 
@@ -12,7 +12,7 @@
 - **Full TypeScript Support**: Auto-generated `.d.ts` definitions for all APIs, options, and enums.
 - **Fail-Fast Topology Declaration**: Declare exchanges, queues (with TTL, max-length, priority, and DLX), and bindings via `declareTopology()` and `declareExchange()`, or customize consumer defaults in `ConfigOptions`.
 - **Delivery Metadata**: Access `routingKey`, `exchange`, `redelivered`, `deliveryTag`, `correlationId`, `messageId`, `appId`, `timestamp`, and `headers` on every `Message`.
-- **Pub/Sub & RPC**: High-throughput publish/subscribe and bidirectional RPC using direct reply-to.
+- **Pub/Sub, Batching & RPC**: High-throughput publish/subscribe, `publishBatch()` (with per-item `BatchPublishError`) / `subscribeBatch()`, and bidirectional RPC using direct reply-to.
 - **Compression & TLS**: Built-in `zstd`, `zlib`, and `lz4` compression plus mutual TLS (`TlsAdaptor`).
 - **Graceful Shutdown**: Cleanly drain consumers and close connections with `dispose()`.
 
@@ -151,11 +151,35 @@ await bus.subscribeBatch(
   5,   // maxDelayMs
 )
 
-await bus.publishBatch(
-  'orders_exchange',
-  'orders.created',
-  [Buffer.from('{"id":1}'), Buffer.from('{"id":2}')],
-)
+try {
+  await bus.publishBatch(
+    'orders_exchange',
+    'orders.created',
+    [Buffer.from('{"id":1}'), Buffer.from('{"id":2}')],
+  )
+} catch (err: any) {
+  if (err.name === 'BatchPublishError') {
+    // err.failures is a Map<number, Error> containing only the failed indices
+    for (const [idx, itemErr] of err.failures as Map<number, Error>) {
+      console.error(`Message ${idx} failed:`, itemErr.message)
+    }
+  }
+}
+```
+
+---
+
+### 5. Declarative Requeue Control (`RequeueError`)
+
+When `subAutoAck` is `false`, rejecting or throwing inside a `subscribe()`, `subscribeBatch()`, or `provideResource()` handler sends `Basic.Nack(requeue=false)` by default (routing to DLX if configured). To request `Basic.Nack(requeue=true)`, throw an error whose message starts with `RequeueError`:
+
+```ts
+await bus.subscribe('orders_exchange', 'orders.created', async (msg) => {
+  if (isTemporaryOutage()) {
+    throw new Error('RequeueError: database temporarily unavailable')
+  }
+  // Any other error sends Basic.Nack(requeue=false)
+})
 ```
 
 ---
@@ -170,4 +194,4 @@ yarn test
 
 ## License
 
-This project is licensed under the [Apache 2.0 License](../../LICENSE).
+This project is licensed under the [Apache 2.0 License](./LICENSE).

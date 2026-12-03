@@ -38,6 +38,32 @@ fn napi_err_to_handler_error(err: napi::Error) -> Box<dyn std::error::Error + Se
   }
 }
 
+fn build_batch_publish_error(
+  env: &Env,
+  total: usize,
+  failures: Vec<(u32, AppError)>,
+) -> Result<napi::Error> {
+  let summary = format!(
+    "Batch publish failed: {}/{} messages failed",
+    failures.len(),
+    total
+  );
+  let global = env.get_global()?;
+  let error_ctor: Function<String, Unknown> = global.get_named_property("Error")?;
+  let mut err_obj = error_ctor.new_instance(summary)?.coerce_to_object()?;
+  err_obj.set_named_property("name", "BatchPublishError")?;
+
+  let map_ctor: Function<(), Unknown> = global.get_named_property("Map")?;
+  let map_obj = map_ctor.new_instance(())?.coerce_to_object()?;
+  let map_set: Function<FnArgs<(u32, Unknown)>, Unknown> = map_obj.get_named_property("set")?;
+  for (idx, app_err) in failures {
+    let item_err = error_ctor.new_instance(format!("{app_err}"))?;
+    map_set.apply(&map_obj, FnArgs::from((idx, item_err)))?;
+  }
+  err_obj.set_named_property("failures", map_obj)?;
+  Ok(napi::Error::from(err_obj.to_unknown()))
+}
+
 struct SubItem {
   message: RuMessage,
   ack_tx: tokio::sync::oneshot::Sender<
@@ -622,8 +648,9 @@ impl AsyncEventbus {
 
   #[napi]
   #[allow(clippy::too_many_arguments)]
-  pub async fn publish_batch(
+  pub fn publish_batch<'env>(
     &self,
+    env: &'env Env,
     exchange_name: String,
     routing_key: String,
     messages: Vec<Either<Buffer, String>>,
@@ -632,7 +659,8 @@ impl AsyncEventbus {
     command_timeout: Option<u32>,
     delivery_mode: Option<DeliveryMode>,
     expiration: Option<u32>,
-  ) -> Result<()> {
+  ) -> Result<PromiseRaw<'env, ()>> {
+    let total = messages.len();
     let payloads: Vec<Vec<u8>> = messages
       .into_iter()
       .map(|body| match body {
@@ -641,30 +669,85 @@ impl AsyncEventbus {
       })
       .collect();
 
-    let ct = content_type.as_deref().unwrap_or("application/json");
+    let eventbus = Arc::clone(&self.eventbus);
+    let ct = content_type.unwrap_or_else(|| "application/json".to_string());
     let enc = content_encoding.unwrap_or(ContentEncoding::Null);
     let dm = delivery_mode.unwrap_or(DeliveryMode::Transient);
     let cmd_timeout = command_timeout.map(|t| std::time::Duration::from_secs(t as u64));
 
-    let futs = payloads.into_iter().map(|payload| {
-      let bus = &self.eventbus;
-      let ex = &exchange_name;
-      let rk = &routing_key;
-      let pub_opts = RuPublishOptions {
-        content_type: ct,
-        content_encoding: enc.clone().into(),
-        command_timeout: cmd_timeout,
-        delivery_mode: dm.clone().into(),
-        expiration,
-      };
-      async move { bus.publish(ex, rk, payload, &pub_opts).await }
-    });
+    env.spawn_future_with_callback(
+      async move {
+        let failures: Vec<(u32, AppError)> = if matches!(enc, ContentEncoding::Null) {
+          let futs = payloads.into_iter().enumerate().map(|(idx, payload)| {
+            let bus = &eventbus;
+            let ex = &exchange_name;
+            let rk = &routing_key;
+            let ct_ref = ct.as_str();
+            let pub_opts = RuPublishOptions {
+              content_type: ct_ref,
+              content_encoding: RuContentEncoding::None,
+              command_timeout: cmd_timeout,
+              delivery_mode: dm.clone().into(),
+              expiration,
+            };
+            async move { (idx as u32, bus.publish(ex, rk, payload, &pub_opts).await) }
+          });
+          futures::future::join_all(futs)
+            .await
+            .into_iter()
+            .filter_map(|(idx, res)| res.err().map(|e| (idx, AppError::from(e))))
+            .collect()
+        } else {
+          let exchange_name: Arc<str> = Arc::from(exchange_name);
+          let routing_key: Arc<str> = Arc::from(routing_key);
+          let ct_arc: Arc<str> = Arc::from(ct);
+          let mut tasks = Vec::with_capacity(total);
+          for payload in payloads {
+            let bus = Arc::clone(&eventbus);
+            let ex = Arc::clone(&exchange_name);
+            let rk = Arc::clone(&routing_key);
+            let ct_ref = Arc::clone(&ct_arc);
+            let ce = enc.clone();
+            let mode = dm.clone();
+            tasks.push(tokio::spawn(async move {
+              let pub_opts = RuPublishOptions {
+                content_type: &ct_ref,
+                content_encoding: ce.into(),
+                command_timeout: cmd_timeout,
+                delivery_mode: mode.into(),
+                expiration,
+              };
+              bus.publish(&ex, &rk, payload, &pub_opts).await
+            }));
+          }
+          let mut errs = Vec::new();
+          for (idx, task) in tasks.into_iter().enumerate() {
+            match task.await {
+              Ok(Ok(())) => {}
+              Ok(Err(e)) => errs.push((idx as u32, AppError::from(e))),
+              Err(e) => errs.push((
+                idx as u32,
+                AppError {
+                  message: Some(e.to_string()),
+                  description: None,
+                  error_type: amqp_client_rust::errors::AppErrorType::InternalError,
+                },
+              )),
+            }
+          }
+          errs
+        };
 
-    futures::future::try_join_all(futs)
-      .await
-      .map_err(AppError::from)?;
-
-    Ok(())
+        Ok(failures)
+      },
+      move |env, failures| {
+        if failures.is_empty() {
+          Ok(())
+        } else {
+          Err(build_batch_publish_error(env, total, failures)?)
+        }
+      },
+    )
   }
 
   #[napi]

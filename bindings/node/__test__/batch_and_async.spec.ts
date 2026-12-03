@@ -115,3 +115,49 @@ test('should support async RPC handlers returning Buffer or string directly', as
 
   await eventbus.dispose()
 })
+
+test('publishBatch should reject with BatchPublishError containing Map<number, Error>', async (t) => {
+  const config = createConfig({ failFastOnDisconnect: true })
+  const qosConfig = createQosConfig({ pubConfirm: true })
+  // Connect to an unreachable port so every publish fails fast
+  const badConfig = new (await import('./helper.ts')).Config(
+    '127.0.0.1',
+    19999,
+    'guest',
+    'guest',
+    '/',
+    {
+      queueName: `q_err_${randomSuffix()}`,
+      rpcExchangeName: `re_err_${randomSuffix()}`,
+      rpcQueueName: `rq_err_${randomSuffix()}`,
+      failFastOnDisconnect: true,
+    },
+  )
+  void config
+  const eventbus = await AsyncEventbus.connect(badConfig, qosConfig)
+  await sleep(150)
+
+  const err: any = await t.throwsAsync(() =>
+    eventbus.publishBatch(
+      'nonexistent_ex',
+      'rk',
+      [Buffer.from('a'), Buffer.from('b'), Buffer.from('c')],
+      'text/plain',
+      ContentEncoding.Null,
+      1,
+      DeliveryMode.Transient,
+    ),
+  )
+
+  t.true(err instanceof Error)
+  t.is(err.name, 'BatchPublishError')
+  t.true(err.message.includes('3/3'))
+  t.true(err.failures instanceof Map)
+  t.is(err.failures.size, 3)
+  t.deepEqual([...err.failures.keys()], [0, 1, 2])
+  for (const [, itemErr] of err.failures) {
+    t.true(itemErr instanceof Error)
+  }
+
+  await eventbus.dispose()
+})
